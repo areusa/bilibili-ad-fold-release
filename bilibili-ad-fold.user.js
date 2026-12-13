@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B站动态带货折叠
 // @namespace    local.bilibili.adfold
-// @version      1.4.5
+// @version      1.4.6
 // @updateURL    https://raw.githubusercontent.com/areusa/bilibili-ad-fold-release/main/bilibili-ad-fold.user.js
 // @downloadURL  https://raw.githubusercontent.com/areusa/bilibili-ad-fold-release/main/bilibili-ad-fold.user.js
 // @description  折叠动态带货，提示视频推广信息，并在原生进度条标记疑似推广区间
@@ -19,7 +19,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      api.bilibili.com
-// @connect      bsbsb.top
+// @connect      bsb.mugendaimewtype.com
 // @connect      aisubtitle.hdslb.com
 // @noframes
 // ==/UserScript==
@@ -112,7 +112,7 @@
       return url.hostname === 'www.bilibili.com' && path.replace(/\/$/, '') === `/video/${key}` ? aid : '';
     } catch { return ''; }
   }
-  const segmentRulesVersion = '区间规则1.1';
+  const segmentRulesVersion = '区间规则1.2';
   if (isVideoPage()) {
     // 层级：主要为“可能存在广告”，次要为来源和命中内容，关闭为低强调操作。
     // 沿用站点背景/文字Token、B站粉色、10px圆角和180ms ease-out；不改变播放器尺寸。
@@ -710,7 +710,7 @@
       return !reason;
     }).map(row => ({
       start: row.segment[0], end: row.segment[1], source: 'community', boundary: '社区原始边界',
-      evidence: { id: String(row.UUID || '').slice(0, 128), category: row.category, duration: row.videoDuration }, version: '小电视空降助手API-2026-10'
+      evidence: { id: String(row.UUID || '').slice(0, 128), category: row.category, duration: row.videoDuration }, version: '社区片段格式1'
     }));
   }
   function subtitleSegments(body, duration, customWords = []) {
@@ -780,6 +780,84 @@
     const format = seconds => (hours ? [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60] : [Math.floor(seconds / 60), seconds % 60]).map(n => String(n).padStart(2, '0')).join(':');
     return `疑似推广 · ${format(start)}–${format(end)}`;
   }
+  // 只读取新版 SubtitleViewReply → VideoSubtitle → SubtitleItem 的语言与地址。
+  // 跳过未知字段和 64 位编号，不依赖完整协议或远端脚本。
+  function subtitleViewTracks(buffer) {
+    const invalid = () => { throw new Error('新版字幕元信息格式无效'); };
+    function fields(bytes, accept) {
+      let pos = 0;
+      function integer(skip = false) {
+        let value = 0;
+        for (let k = 0; k < (skip ? 10 : 5); k++) {
+          if (pos >= bytes.length) invalid();
+          const b = bytes[pos++];
+          if (!skip) value += (b & 127) * 128 ** k;
+          if (!(b & 128)) return value;
+        }
+        invalid();
+      }
+      while (pos < bytes.length) {
+        const tag = integer(), wire = tag % 8;
+        if (tag < 8 || tag > 0xffffffff) invalid();
+        if (!wire) { integer(true); continue; }
+        const length = wire === 2 ? integer() : wire === 1 ? 8 : wire === 5 ? 4 : invalid();
+        if (pos + length > bytes.length) invalid();
+        if (wire === 2) accept(Math.floor(tag / 8), bytes.subarray(pos, pos + length));
+        pos += length;
+      }
+    }
+    const tracks = [], text = new TextDecoder('utf-8', { fatal: true });
+    fields(new Uint8Array(buffer), (key, video) => {
+      if (key !== 1) return;
+      fields(video, (field, item) => {
+        if (field !== 3) return;
+        if (tracks.length >= 100) invalid();
+        const track = {};
+        fields(item, (id, value) => {
+          if (id === 3 || id === 5) {
+            if (value.length > 8192) invalid();
+            track[id === 3 ? 'lan' : 'subtitle_url'] = text.decode(value);
+          }
+        });
+        tracks.push(track);
+      });
+    });
+    return tracks;
+  }
+  function subtitleAddress(value) {
+    if (typeof value !== 'string' || !/^(?:https:)?\/\//.test(value)) return null;
+    try {
+      const u = new URL(value, 'https://www.bilibili.com');
+      return u.origin === 'https://aisubtitle.hdslb.com' && !u.username && !u.password ? u.href : null;
+    } catch { return null; }
+  }
+  function subtitleResources(entries, t, tracks = []) {
+    const result = {};
+    for (const entry of entries) {
+      if (!entry.name.includes('bilibili.com/x/') && !entry.name.includes('aisubtitle.hdslb.com/')) continue;
+      let u;
+      try { u = new URL(entry.name); } catch { continue; }
+      const p = u.searchParams;
+      if (u.origin === 'https://api.bilibili.com' && !u.username && !u.password) {
+        if (u.pathname === '/x/v2/subtitle/web/view') {
+          // 新分P的请求出现后，不再把上一个分P的字幕正文当成本片资源。
+          result.view = p.get('oid') === t.cid && p.get('pid') === t.aid ? entry : null;
+          result.native = null;
+        }
+        if (u.pathname === '/x/player/wbi/v2' && p.get('cid') === t.cid &&
+            (p.get('bvid') === t.bvid || p.get('aid') === t.aid)) result.legacy = entry;
+      } else if (result.view && entry.startTime >= result.view.responseEnd && subtitleAddress(entry.name)) {
+        // 只采用有当前素材标识的原生请求，避免预加载、切集或多播放器串用字幕。
+        const cid = p.get('cid');
+        const queryMatches = u.search.length > 24 && tracks.some(track => {
+          const address = track.subtitle_url || '';
+          return address.includes('?') && address.slice(address.indexOf('?')) === u.search;
+        });
+        if (cid ? cid === t.cid : u.pathname.split(/[^0-9]+/).includes(t.cid) || queryMatches) result.native = entry.name;
+      }
+    }
+    return result;
+  }
   function startVideoSegments() {
     // 函数声明可提前调用；规则版本已在视频分支前初始化。
     const version = segmentRulesVersion;
@@ -795,7 +873,8 @@
     function identity() {
       try {
         const page = typeof unsafeWindow === 'object' ? unsafeWindow : window;
-        const input = page.player?.__getUserParams?.().input;
+        const manifest = page.player?.getManifest?.();
+        const input = manifest?.bvid && manifest.cid && manifest.aid ? manifest : page.player?.__getUserParams?.()?.input;
         const video = document.querySelector('.bpx-player-video-wrap video,video');
         const key = currentVideoKey();
         const bvid = String(input?.bvid || ''), cid = String(input?.cid || ''), aid = String(input?.aid || ''), part = Number(input?.p || 1);
@@ -830,7 +909,7 @@
       return entry;
     }
     async function saveCache(t, source, result) {
-      if (!current(t, true)) return;
+      if (!current(t, true) || source === 'subtitle' && result.state === '不可用') return;
       const locks = navigator.locks;
       await locks.request('baf-segment-cache-v1', t.timedOut ? {} : { signal: t.controller.signal }, () => {
         if (!current(t, true)) return;
@@ -861,19 +940,24 @@
             const abort = () => { try { handle?.abort(); } catch { /* 迟到结果仍会校验代次。 */ } reject(new Error('任务已取消')); };
             t.controller.signal.addEventListener('abort', abort, { once: true });
             const finish = (fn, value) => { t.controller.signal.removeEventListener('abort', abort); fn(value); };
-            handle = GM_xmlhttpRequest({ method: 'GET', url, anonymous: mode !== 'metadata', responseType: 'arraybuffer', timeout: Math.max(1, t.deadline - Date.now()),
-              headers: { Accept: 'application/json', ...(mode === 'community' ? { Origin: 'https://www.bilibili.com', 'X-Ext-Version': 'bilibili-ad-fold/1.4.5' } : { Referer: 'https://www.bilibili.com/' }) },
+            handle = GM_xmlhttpRequest({ method: 'GET', url, anonymous: !api, redirect: 'error', responseType: 'arraybuffer', timeout: Math.max(1, Math.min(mode === 'community' ? 20000 : 6000, t.deadline - Date.now())),
+              headers: { Accept: mode === 'view' ? 'application/octet-stream' : 'application/json', ...(mode === 'community' ? { Origin: 'https://www.bilibili.com', 'X-Ext-Version': 'bilibili-ad-fold/1.4.6' } : { Referer: 'https://www.bilibili.com/' }) },
               onprogress: e => { if (e.loaded > 2 * 1024 * 1024) { handle?.abort(); finish(reject, new Error('响应超过2MB预算')); } },
               onload: r => finish(resolve, r), onerror: () => finish(reject, new Error('网络请求失败')), ontimeout: () => finish(reject, new Error('请求超时')), onabort: () => finish(reject, new Error('请求已取消')) });
           });
           check(t); status = response.status;
           retry = response.responseHeaders?.match(/^retry-after:\s*(.+)$/im)?.[1] || '';
-          if (mode === 'community' && status === 404) return [];
+          if (mode === 'community' && status === 404) throw new Error('社区接口返回404，无法确认是否有标注');
           if (status !== 200) throw new Error(`HTTP ${status}`);
           const buffer = response.response;
           if (!buffer || buffer.byteLength > 2 * 1024 * 1024) throw new Error('响应超过字节预算');
-          const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer));
+          if (mode === 'view' && !buffer.byteLength) throw new Error('独立字幕接口返回空响应');
+          if (mode === 'view' && !/^content-type:\s*application\/json/im.test(response.responseHeaders || '')) return subtitleViewTracks(buffer);
+          let data;
+          try { data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer)); }
+          catch { throw new Error('接口返回内容不是有效的JSON'); }
           if ([-352, -412, -509].includes(data?.code)) { status = 412; throw new Error('接口业务风控'); }
+          if (mode === 'view') throw new Error('独立字幕接口未返回预期的二进制数据');
           return data;
         } catch (error) {
           if (!t.controller.signal.aborted) {
@@ -887,11 +971,64 @@
     }
     function publish(t, source, result) {
       if (!current(t)) return;
-      t.sources[source] = { ...result, records: undefined };
+      t.sources[source] = { ...result, hits: result.records.length, records: undefined };
       t.records = [...t.records.filter(r => r.source !== source), ...result.records.map(r => ({ ...r, bvid: t.bvid, cid: t.cid, epoch: t.epoch, ruleVersion: version }))];
       t.groups = segmentGroups(t.records);
       if (!t.firstResultMs && t.groups.length) t.firstResultMs = Date.now() - t.started;
       renderSoon();
+    }
+    async function readSubtitles(t) {
+      let viewTracks = [];
+      const resources = () => subtitleResources(performance.getEntriesByType('resource'), t, viewTracks);
+      let refs = resources();
+      // 先等独立字幕请求。旧播放器只有 WBI 时，给新版请求留出短暂的启动窗口。
+      while (!refs.native && !refs.view && Date.now() - t.started < (refs.legacy ? 1200 : 8000)) {
+        await wait(150, t.controller.signal);
+        check(t);
+        refs = resources();
+      }
+      const unavailable = reason => ({ state: '不可用', reason, records: [], coverage: [] });
+      const analyzeTrack = async (url, route, lan = '') => {
+        const data = await request(t, url, 'subtitle');
+        t.sources.subtitle = { state: '分析中', route };
+        const analysis = subtitleSegments(data.body, t.duration, keywords);
+        return { state: '部分完成', ...analysis, route, language: String(lan).slice(0, 24), hits: analysis.records.length };
+      };
+      function choose(tracks) {
+        const usable = tracks.filter(s => subtitleAddress(s?.subtitle_url));
+        return usable.find(s => /^(?:ai-)?zh/.test(s.lan)) || usable[0];
+      }
+      if (refs.native) return analyzeTrack(refs.native, '播放器原生字幕');
+      let viewReason = '';
+      if (refs.view) {
+        viewTracks = await request(t, refs.view.name, 'view');
+        const track = choose(viewTracks);
+        if (track) return analyzeTrack(subtitleAddress(track.subtitle_url), '独立字幕接口', track.lan);
+        viewReason = viewTracks.length ? '独立接口轨道需播放器处理，尚未取得可核验的正文' : '独立接口未返回字幕轨道';
+        refs = resources();
+        if (refs.native) return analyzeTrack(refs.native, '播放器原生字幕');
+      }
+      // 只等新出现的正文请求，不重复查询元信息，也不延迟社区标记。
+      async function lateNative(reason) {
+        const end = Math.min(t.deadline - 1200, t.started + 12000);
+        while (viewTracks.length && Date.now() < end) {
+          await wait(400, t.controller.signal);
+          check(t);
+          const native = resources().native;
+          if (native) return analyzeTrack(native, '播放器原生字幕');
+        }
+        return unavailable(reason);
+      }
+      if (!refs.legacy) return lateNative(viewReason || '未观察到当前分P的字幕或WBI请求');
+      const meta = await request(t, refs.legacy.name, 'metadata');
+      if (meta.code !== 0 || String(meta.data?.cid) !== t.cid || String(meta.data?.aid) !== t.aid) throw new Error('字幕元信息与当前素材不匹配');
+      const tracks = meta.data?.subtitle?.subtitles || [];
+      const track = choose(tracks);
+      if (track) return analyzeTrack(subtitleAddress(track.subtitle_url), '兼容WBI接口', track.lan);
+      const native = resources().native;
+      if (native) return analyzeTrack(native, '播放器原生字幕');
+      const reason = meta.data?.need_login_subtitle ? '当前会话需要登录才能取得字幕' : tracks.length ? '字幕地址不在可用范围内' : '当前素材未提供可用字幕';
+      return lateNative([viewReason, reason].filter(Boolean).join('；'));
     }
     async function analyze(t, source) {
       const enabled = settings[source];
@@ -902,39 +1039,18 @@
         await navigator.locks.request(`baf-segment-source:${t.bvid}:${t.cid}:${source}`, { signal: t.controller.signal }, async () => {
           check(t);
           const cached = readCache(t, source);
-          if (cached) { publish(t, source, { ...cached, cache: true }); return; }
+          // 登录及字幕开关可能改变可用性，上一页的空轨道不能掩盖新出现的字幕。
+          if (cached && !(source === 'subtitle' && cached.state === '不可用')) { publish(t, source, { ...cached, cache: true }); return; }
           t.sources[source] = { state: '获取中' };
           let result;
           if (source === 'community') {
             const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t.bvid));
             check(t);
             const prefix = [...new Uint8Array(digest)].map(n => n.toString(16).padStart(2, '0')).join('').slice(0, 4);
-            const data = await request(t, `https://bsbsb.top/api/skipSegments/${prefix}?categories=${encodeURIComponent('["sponsor","selfpromo"]')}`, 'community');
+            const data = await request(t, `https://bsb.mugendaimewtype.com/api/skipSegments/${prefix}?categories=${encodeURIComponent('["sponsor","selfpromo"]')}`, 'community');
             const rejected = {};
-            result = { state: '完成', records: communitySegments(data, t, rejected), rejected, coverage: '仅社区已有标注，不代表检查全片' };
-          } else {
-            let entry;
-            while (!entry && Date.now() < t.deadline - 400) {
-              entry = performance.getEntriesByType('resource').slice().reverse().find(e => {
-                try { const u = new URL(e.name); return u.protocol === 'https:' && u.hostname === 'api.bilibili.com' && u.pathname === '/x/player/wbi/v2' && u.searchParams.get('cid') === t.cid && (u.searchParams.get('bvid') === t.bvid || u.searchParams.get('aid') === t.aid); } catch { return false; }
-              });
-              if (!entry) await wait(100, t.controller.signal);
-              check(t);
-            }
-            if (!entry) throw new Error('尚未观察到当前CID的原生WBI字幕请求');
-            const meta = await request(t, entry.name, 'metadata');
-            if (meta.code !== 0 || String(meta.data?.cid) !== t.cid || String(meta.data?.aid) !== t.aid) throw new Error('字幕元信息与当前素材不匹配');
-            const tracks = meta.data?.subtitle?.subtitles || [];
-            const track = tracks.find(s => /^(?:ai-)?zh/.test(s.lan)) || tracks[0];
-            if (!track?.subtitle_url) result = { state: '不可用', records: [], reason: meta.data?.need_login_subtitle ? '当前会话需要登录才能取得字幕' : '当前素材未提供可用字幕', coverage: [] };
-            else {
-              const url = new URL(track.subtitle_url, 'https://www.bilibili.com');
-              if (url.protocol !== 'https:' || url.hostname !== 'aisubtitle.hdslb.com') throw new Error('字幕资源不在已验证的主机白名单内');
-              const data = await request(t, url.href, 'subtitle');
-              t.sources[source] = { state: '分析中' };
-              result = { state: '部分完成', ...subtitleSegments(data.body, t.duration, keywords), language: String(track.lan || '') };
-            }
-          }
+            result = { state: '完成', route: 'BiliFlashDrop', records: communitySegments(data, t, rejected), rejected, coverage: '仅社区已有标注，不代表检查全片' };
+          } else result = await readSubtitles(t);
           check(t); result.elapsedMs = Date.now() - t.started;
           publish(t, source, result);
           await saveCache(t, source, result);
@@ -965,7 +1081,7 @@
       if (!id || task && (task.key !== id.key || task.video !== id.video || Math.abs(task.duration - id.duration) > 0.1 || task.stamp !== id.stamp)) cancel();
       if (id && !task) {
         const controller = new AbortController();
-        task = { ...id, epoch: ++epoch, controller, started: Date.now(), deadline: Date.now() + 4500, records: [], groups: [], sources: {}, firstResultMs: null };
+        task = { ...id, epoch: ++epoch, controller, started: Date.now(), deadline: Date.now() + 20000, records: [], groups: [], sources: {}, firstResultMs: null };
         const t = task;
         if (!sessions.has(id.key)) sessions.set(id.key, []);
         if (sessions.size > 40) sessions.delete(sessions.keys().next().value);
@@ -973,12 +1089,12 @@
         t.budgetTimer = setTimeout(() => {
           t.timedOut = true;
           for (const source of ['community', 'subtitle']) if (['等待', '获取中', '分析中'].includes(t.sources[source]?.state)) {
-            const result = { state: '失败', reason: '4.5秒轻分析预算结束', records: [], coverage: [] };
+            const result = { state: '失败', reason: '20秒区间查询预算结束', records: [], coverage: [] };
             publish(t, source, result);
             void saveCache(t, source, result).catch(() => {});
           }
           t.controller.abort();
-        }, 4500);
+        }, 20000);
         void Promise.allSettled(['community', 'subtitle'].map(source => analyze(t, source))).then(() => clearTimeout(t.budgetTimer));
       }
       renderSoon();
@@ -1080,7 +1196,7 @@
       tip.style.left = `${Math.max(4, Math.min(playerRoot.clientWidth - width - 4, center - width / 2))}px`;
       tip.style.top = `${Math.max(4, top)}px`;
     }
-    for (const [name, label] of [['marks', '区间标记显示'], ['community', '社区查询（第三方接收BVID哈希前缀和网络信息）'], ['subtitle', '字幕规则分析'], ['auto', '区间自动短提示']]) {
+    for (const [name, label] of [['marks', '区间标记显示'], ['community', '社区查询（BiliFlashDrop 接收BVID哈希前缀和网络信息）'], ['subtitle', '字幕规则分析'], ['auto', '区间自动短提示']]) {
       GM_registerMenuCommand(`${label}：${settings[name] ? '开' : '关'}（切换）`, () => {
         settings[name] = !settings[name]; GM_setValue(settingKey, settings);
         if (name === 'community' || name === 'subtitle') { cancel(); poll(); }
